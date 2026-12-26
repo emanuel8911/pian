@@ -7,7 +7,7 @@
 <style>
 :root{color-scheme:light dark}
 body{font-family:-apple-system,sans-serif;margin:0;padding:16px 16px 320px;font-size:17px}
-button,select,.add{font:inherit;padding:10px 14px;border-radius:10px;border:1px solid #8886;background:#8882;color:inherit}
+button,select,.add{display:inline-block;margin:0 0 6px;font:inherit;padding:10px 14px;border-radius:10px;border:1px solid #8886;background:#8882;color:inherit}
 select{width:100%;margin:8px 0}
 ul{list-style:none;padding:0}
 li{display:flex;gap:8px;margin:6px 0}
@@ -31,6 +31,7 @@ input[type=range]{width:100%;height:32px}
   <input id="pos" type="range" min="0" value="0" step="0.1">
   <div class="row"><span id="now">0:00</span><span id="total">0:00</span></div>
   <div class="row"><button id="stop">■ Stop</button><button id="play">▶ Play</button></div>
+  <label class="row"><span>Compensare Disklavier</span><input id="comp" type="checkbox" checked></label>
   <div class="row"><span id="vlabel"></span></div>
   <input id="vol" type="range" min="10" max="150" step="5">
   <div class="row"><button id="down">−</button><span id="tlabel"></span><button id="up">+</button></div>
@@ -101,15 +102,47 @@ const send = m => { try { out && out.send(m); } catch (e) { $('status').textCont
 const duration = () => events.length ? events[events.length - 1].time : 0;
 const clock = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 
+// Compensare Disklavier: notele slabe se trimit mai devreme fata de cele tari.
+// Valori: tabelul velocitate-intarziere de la willshare.com/bobw/disk_tricks.html
+let comp = true, queue = [];
+const sounding = new Set(), lastOn = new Map(), lastOff = new Map();
+function pianoDelay(v) {
+  const t = [[32, 212], [40, 152], [48, 68], [64, 44], [127, 32]];
+  if (v <= t[0][0]) return t[0][1];
+  for (let i = 1; i < t.length; i++) if (v <= t[i][0]) {
+    const [a, x] = t[i - 1], [b, y] = t[i];
+    return x + (y - x) * (v - a) / (b - a);
+  }
+  return 32;
+}
+function emit(m) {
+  if (m[0] === 0x90) sounding.add(m[1]); else if (m[0] === 0x80) sounding.delete(m[1]);
+  send(m);
+}
+function schedule(m) {
+  if (!comp) return emit(m);
+  const now = performance.now(), on = m[0] === 0x90;
+  let due = now + 212 - (on ? pianoDelay(m[2]) : 36);
+  // pastram ordinea apasare / eliberare pentru aceeasi clapa
+  if (on) { due = Math.max(due, (lastOff.get(m[1]) || 0) + 1); lastOn.set(m[1], due); }
+  else if (m[0] === 0x80) { due = Math.max(due, (lastOn.get(m[1]) || 0) + 20); lastOff.set(m[1], due); }
+  queue.push({ due, m });
+}
+function flush() {
+  const now = performance.now(), ready = queue.filter(q => q.due <= now).sort((a, b) => a.due - b.due);
+  queue = queue.filter(q => q.due > now);
+  ready.forEach(q => emit(q.m));
+}
 function silence() {
-  for (const note of active.values()) send([0x80, note, 0]);
-  active.clear();
+  queue = []; lastOn.clear(); lastOff.clear();
+  for (const note of sounding) send([0x80, note, 0]);
+  sounding.clear(); active.clear();
   for (const cc of [64, 66, 67, 123]) send([0xB0, cc, 0]);
 }
 function handle(msg) {
   const m = msg.slice(), kind = m[0] & 0xF0, ch = m[0] & 15;
   if (ch === 9) return; // fara tobe
-  if (kind === 0xB0 && [64, 66, 67].includes(m[1])) return send([0xB0, m[1], m[2]]); // pedale pe canalul 1
+  if (kind === 0xB0 && [64, 66, 67].includes(m[1])) return schedule([0xB0, m[1], m[2]]); // pedale pe canalul 1
   if (kind !== 0x80 && kind !== 0x90) return;
   const key = ch << 8 | m[1];
   if (kind === 0x90 && m[2] > 0) {
@@ -124,12 +157,13 @@ function handle(msg) {
     active.delete(key);
   }
   m[0] = kind; // totul pe canalul 1, partea de pian
-  send(m);
+  schedule(m);
 }
 function tick() {
   elapsed = performance.now() / 1000 - start;
   while (index < events.length && events[index].time <= elapsed) handle(events[index++].msg);
-  if (index >= events.length) { pause(); seek(0); }
+  flush();
+  if (index >= events.length && !queue.length) { pause(); seek(0); }
   else draw();
 }
 function draw() {
@@ -228,6 +262,9 @@ async function connect() {
 }
 
 $('scan').onclick = connect;
+try { comp = localStorage.getItem('comp') !== '0'; } catch (e) {}
+$('comp').checked = comp;
+$('comp').onchange = () => { silence(); comp = $('comp').checked; try { localStorage.setItem('comp', comp ? '1' : '0'); } catch (e) {} };
 $('test').onclick = () => {
   if (!out) { $('status').textContent = 'Niciun pian conectat.'; return; }
   send([0x90, 60, 80]);
