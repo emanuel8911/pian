@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="ro">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PianMIDI</title>
+<style>
+:root{color-scheme:light dark}
+body{font-family:-apple-system,sans-serif;margin:0;padding:16px 16px 320px;font-size:17px}
+button,select,.add{font:inherit;padding:10px 14px;border-radius:10px;border:1px solid #8886;background:#8882;color:inherit}
+select{width:100%;margin:8px 0}
+ul{list-style:none;padding:0}
+li{display:flex;gap:8px;margin:6px 0}
+li button:first-child{flex:1;text-align:left;overflow:hidden}
+li.on button:first-child{border-color:#08f;border-width:2px}
+#controls{position:fixed;left:0;right:0;bottom:0;padding:16px;background:Canvas;border-top:1px solid #8886}
+input[type=range]{width:100%;height:32px}
+.row{display:flex;justify-content:space-between;align-items:center;margin:6px 0;gap:8px}
+#status{color:#888;font-size:14px}
+</style>
+</head>
+<body>
+<h2>PianMIDI</h2>
+<div id="status">Se caută MIDI…</div>
+<select id="out"></select>
+<button id="scan">Reîmprospătează</button>
+<label class="add">+ Adaugă MIDI<input id="file" type="file" multiple hidden></label>
+<ul id="list"></ul>
+<div id="controls" hidden>
+  <input id="pos" type="range" min="0" value="0" step="0.1">
+  <div class="row"><span id="now">0:00</span><span id="total">0:00</span></div>
+  <div class="row"><button id="stop">■ Stop</button><button id="play">▶ Play</button></div>
+  <div class="row"><span id="vlabel"></span></div>
+  <input id="vol" type="range" min="10" max="150" step="5">
+  <div class="row"><button id="down">−</button><span id="tlabel"></span><button id="up">+</button></div>
+</div>
+<script>
+// ---- citire fisier MIDI ----
+function parseMidi(buffer) {
+  const d = new Uint8Array(buffer);
+  let i = 0;
+  const byte = () => { if (i >= d.length) throw new Error('invalid'); return d[i++]; };
+  const num = n => { let v = 0; while (n--) v = v * 256 + byte(); return v; };
+  const vlq = () => { let v = 0, b; do { b = byte(); v = v * 128 + (b & 127); } while (b & 128); return v; };
+  const tag = () => String.fromCharCode(byte(), byte(), byte(), byte());
+  while (i + 4 <= d.length && !(d[i] === 77 && d[i+1] === 84 && d[i+2] === 104 && d[i+3] === 100)) i++;
+  if (tag() !== 'MThd') throw new Error('invalid');
+  const hlen = num(4), hstart = i;
+  num(2);
+  const tracks = num(2), division = num(2);
+  i = hstart + hlen;
+  const raw = [], tempos = [];
+  let read = 0;
+  while (read < tracks && i + 8 <= d.length) {
+    const name = tag(), len = num(4), end = Math.min(i + len, d.length);
+    if (name !== 'MTrk') { i = end; continue; }
+    read++;
+    let tick = 0, status = 0;
+    while (i < end) {
+      tick += vlq();
+      let b = byte();
+      if (b === 0xFF) {
+        const type = byte(), l = vlq();
+        if (type === 0x51 && l === 3) tempos.push({ tick, us: num(3) }); else i += l;
+        if (type === 0x2F) break;
+        continue;
+      }
+      if (b === 0xF0 || b === 0xF7) { const l = vlq(); i += l; continue; }
+      if (b & 128) { status = b; b = byte(); }
+      if (status < 0x80 || status >= 0xF0) throw new Error('invalid');
+      const msg = [status, b], kind = status & 0xF0;
+      if (kind !== 0xC0 && kind !== 0xD0) msg.push(byte());
+      raw.push({ tick, msg });
+    }
+    i = end;
+  }
+  raw.sort((a, b) => a.tick - b.tick);
+  tempos.sort((a, b) => a.tick - b.tick);
+  const smpte = division & 0x8000;
+  let tempo = 500000, last = 0, time = 0, t = 0;
+  const secs = n => smpte ? n / ((256 - (division >> 8)) * (division & 255))
+                          : n * tempo / 1e6 / division;
+  const events = raw.map(e => {
+    while (t < tempos.length && tempos[t].tick <= e.tick) {
+      time += secs(tempos[t].tick - last); last = tempos[t].tick; tempo = tempos[t++].us;
+    }
+    time += secs(e.tick - last); last = e.tick;
+    return { time, msg: e.msg };
+  });
+  if (!events.length) throw new Error('invalid');
+  return events;
+}
+
+// ---- redare ----
+let midi = null, out = null, events = [], index = 0, elapsed = 0, start = 0, timer = null;
+let transpose = 0, volume = 100, current = null, lock = null;
+const active = new Map();
+const $ = id => document.getElementById(id);
+const send = m => { try { out && out.send(m); } catch (e) { $('status').textContent = 'Eroare MIDI: ' + e.message; } };
+const duration = () => events.length ? events[events.length - 1].time : 0;
+const clock = s => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+
+function silence() {
+  for (const [key, note] of active) send([0x80 | (key >> 8), note, 0]);
+  active.clear();
+  for (let c = 0; c < 16; c++) { send([0xB0 | c, 64, 0]); send([0xB0 | c, 123, 0]); }
+}
+function handle(msg) {
+  const m = msg.slice(), kind = m[0] & 0xF0, ch = m[0] & 15;
+  if (ch === 9) return; // fara tobe
+  if (kind !== 0x80 && kind !== 0x90 && kind !== 0xA0) return send(m);
+  const key = ch << 8 | m[1];
+  if (kind === 0x90 && m[2] > 0) {
+    const note = m[1] + transpose;
+    if (note < 0 || note > 127) return;
+    m[1] = note;
+    m[2] = Math.min(127, Math.max(1, Math.round(m[2] * volume / 100)));
+    active.set(key, note);
+  } else {
+    if (!active.has(key)) return;
+    m[1] = active.get(key);
+    if (kind !== 0xA0) active.delete(key);
+  }
+  send(m);
+}
+function tick() {
+  elapsed = performance.now() / 1000 - start;
+  while (index < events.length && events[index].time <= elapsed) handle(events[index++].msg);
+  if (index >= events.length) { pause(); seek(0); }
+  else draw();
+}
+function draw() {
+  $('pos').value = elapsed; $('now').textContent = clock(elapsed);
+  $('play').textContent = timer ? '❚❚ Pauză' : '▶ Play';
+}
+async function play() {
+  if (timer || !events.length) return;
+  if (!out) $('status').textContent = 'Niciun pian conectat.';
+  start = performance.now() / 1000 - elapsed;
+  timer = setInterval(tick, 5);
+  draw();
+  try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+function pause() {
+  clearInterval(timer); timer = null; silence(); draw();
+  if (lock) { lock.release().catch(() => {}); lock = null; }
+}
+function seek(s) {
+  silence();
+  elapsed = s; start = performance.now() / 1000 - s;
+  index = events.findIndex(e => e.time >= s);
+  if (index < 0) index = events.length;
+  for (const e of events.slice(0, index)) {
+    const kind = e.msg[0] & 0xF0;
+    if (kind === 0xC0 || (kind === 0xB0 && ![64, 66, 67].includes(e.msg[1]))) send(e.msg);
+  }
+  draw();
+}
+
+// ---- piese salvate ----
+const dbReady = new Promise((ok, fail) => {
+  const r = indexedDB.open('pianmidi', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('songs', { keyPath: 'name' });
+  r.onsuccess = () => ok(r.result); r.onerror = () => fail(r.error);
+});
+const memory = new Map();
+async function store(mode, fn) {
+  const db = await dbReady;
+  return new Promise((ok, fail) => {
+    const tx = db.transaction('songs', mode), req = fn(tx.objectStore('songs'));
+    tx.oncomplete = () => ok(req.result); tx.onerror = tx.onabort = () => fail(tx.error);
+  });
+}
+const putSong = async s => { memory.set(s.name, s); try { await store('readwrite', o => o.put(s)); } catch (e) { $('status').textContent = 'Piesele nu pot fi salvate în acest browser.'; } };
+
+function show() {
+  $('list').textContent = '';
+  [...memory.values()].sort((a, b) => a.name.localeCompare(b.name)).forEach(song => {
+    const li = document.createElement('li'), open = document.createElement('button'), del = document.createElement('button');
+    if (current && current.name === song.name) li.className = 'on';
+    open.textContent = song.name.replace(/\.(midi?|kar)$/i, '');
+    del.textContent = '✕';
+    open.onclick = () => select(song);
+    del.onclick = async () => {
+      if (!confirm('Ștergi ' + song.name + '?')) return;
+      if (current === song) { pause(); current = null; events = []; $('controls').hidden = true; }
+      memory.delete(song.name);
+      try { await store('readwrite', o => o.delete(song.name)); } catch (e) {}
+      show();
+    };
+    li.append(open, del); $('list').append(li);
+  });
+}
+function select(song) {
+  pause();
+  try { events = parseMidi(song.data); } catch (e) { alert('Fișierul nu poate fi citit.'); return; }
+  current = song; volume = song.volume ?? 100; transpose = song.transpose ?? 0;
+  $('controls').hidden = false;
+  $('pos').max = duration(); $('total').textContent = clock(duration());
+  labels(); seek(0); show(); play();
+}
+function labels() {
+  $('vol').value = volume;
+  $('vlabel').textContent = 'Volum ' + volume + '%';
+  $('tlabel').textContent = 'Transpunere: ' + (transpose > 0 ? '+' : '') + transpose;
+}
+function change(v, t) {
+  if (t !== transpose) silence();
+  volume = v; transpose = Math.max(-12, Math.min(12, t));
+  labels();
+  if (current) { current.volume = volume; current.transpose = transpose; putSong(current); }
+}
+
+// ---- MIDI ----
+function outputs() {
+  const list = [...midi.outputs.values()].filter(o => o.state !== 'disconnected');
+  $('out').textContent = '';
+  list.forEach(o => $('out').add(new Option(o.name, o.id)));
+  const keep = list.find(o => out && o.id === out.id) || list.find(o => !/network/i.test(o.name)) || null;
+  if (out && (!keep || keep.id !== out.id)) pause();
+  out = keep;
+  if (out) $('out').value = out.id;
+  $('status').textContent = out ? 'Conectat: ' + out.name : 'Niciun pian găsit. Conectează-l prin Bluetooth MIDI.';
+}
+async function connect() {
+  if (!navigator.requestMIDIAccess) { $('status').textContent = 'Acest browser nu are MIDI. Deschide pagina în MIDIWeb Browser.'; return; }
+  try { midi = await navigator.requestMIDIAccess(); midi.onstatechange = outputs; outputs(); }
+  catch (e) { $('status').textContent = 'Accesul MIDI a fost refuzat.'; }
+}
+
+$('scan').onclick = connect;
+$('out').onchange = () => { silence(); out = midi.outputs.get($('out').value); };
+$('file').onchange = async e => {
+  for (const f of e.target.files) {
+    const data = await f.arrayBuffer();
+    try { parseMidi(data); } catch (err) { alert(f.name + ' nu este un fișier MIDI valid.'); continue; }
+    await putSong({ name: f.name, data });
+  }
+  e.target.value = ''; show();
+};
+$('play').onclick = () => timer ? pause() : play();
+$('stop').onclick = () => { pause(); seek(0); };
+$('pos').oninput = () => seek(+$('pos').value);
+$('vol').oninput = () => change(+$('vol').value, transpose);
+$('down').onclick = () => change(volume, transpose - 1);
+$('up').onclick = () => change(volume, transpose + 1);
+window.addEventListener('pagehide', silence);
+(async () => {
+  connect();
+  try { (await store('readonly', o => o.getAll())).forEach(s => memory.set(s.name, s)); } catch (e) {}
+  show();
+})();
+</script>
+</body>
+</html>
